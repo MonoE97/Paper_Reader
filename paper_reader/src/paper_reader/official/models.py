@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Protocol, Self
 from urllib.parse import urlsplit
 import ipaddress
 
-from pydantic import JsonValue, SecretStr, StringConstraints, field_validator, model_validator
+from pydantic import Field, JsonValue, SecretStr, StringConstraints, field_validator, model_validator
 
 from paper_reader.contracts import ArtifactRef, NonNegativeInt, PortableIdentifier, Rfc3339Utc, Sha256, StrictContractModel
 
@@ -115,7 +115,7 @@ class ZoteroGateway(Protocol):
 
     def get_item(self, key: str) -> ItemSnapshot: ...
     def item_exists(self, key: str) -> bool: ...
-    def get_children(self, key: str) -> tuple[ItemSnapshot, ...]: ...
+    def get_children(self, key: str, *, include_trashed: bool = False) -> tuple[ItemSnapshot, ...]: ...
     def search_items(self, query: str) -> tuple[ItemSnapshot, ...]: ...
     def get_collections(self) -> tuple[CollectionSnapshot, ...]: ...
     def get_library_version(self) -> int: ...
@@ -124,6 +124,8 @@ class ZoteroGateway(Protocol):
                      credentials: SecretStr, write_token: str) -> tuple[ItemWriteResult, ...]: ...
     def patch_item(self, key: str, patch: ItemPatch, *, expected_version: int,
                    credentials: SecretStr) -> ItemWriteResult: ...
+    def patch_cleanup_item(self, key: str, patch: CleanupPatch, *, expected_version: int,
+                           credentials: SecretStr) -> ItemWriteResult: ...
     def request_upload(self, attachment_key: str, source, *, filename: str,
                        expected_file_md5: str | None, credentials: SecretStr) -> UploadPermit: ...
     def send_upload(self, permit: UploadPermit, source) -> UploadReceipt: ...
@@ -169,6 +171,34 @@ class AttachmentCreate(StrictContractModel):
 
 class ItemPatch(StrictContractModel):
     collections: tuple[ItemKey, ...]
+
+
+class ItemTag(StrictContractModel):
+    tag: Text
+    type: Literal[0, 1] | None = None
+
+
+class KeeperPatch(StrictContractModel):
+    collections: tuple[ItemKey, ...]
+    tags: tuple[ItemTag, ...]
+
+
+class AttachmentParentPatch(StrictContractModel):
+    parent_key: ItemKey = Field(serialization_alias='parentItem')
+
+
+class TrashPatch(StrictContractModel):
+    deleted: Literal[True] = True
+
+    @field_validator('deleted', mode='before')
+    @classmethod
+    def require_trash(cls, value):
+        if value is not True:
+            raise ValueError('only moving to trash is supported')
+        return value
+
+
+CleanupPatch = KeeperPatch | AttachmentParentPatch | TrashPatch
 
 
 @dataclass(frozen=True, repr=False)

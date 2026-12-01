@@ -69,6 +69,7 @@ From each installed skill root, run `uv sync --locked` and `uv run <skill> --hel
 - Batch: `preview`, `approve`, `apply`; existing core plans and exact request UUIDs are required. No runtime LLM worker/lease scheduler is added.
 - Operational stdout is one strict `.command-result.v3` JSON; help/version are human-readable. Historical/unknown lifecycle inputs fail without migration or fallback.
 - Reusable Python services live in `paper_reader.services`; CLI adapters reuse analysis and the single executor. Batch consumes command envelopes and opaque core references, not core schema implementations.
+- Explicit duplicate cleanup uses `services.plan_cleanup` with chosen keeper/discard snapshots: retain distinct PDFs and notes, union approved active collections/tags, then move the duplicate parent to Zotero Trash. It uses the existing preview/approval/apply/reconcile path; it never auto-selects keepers or permanently deletes items.
 
 Read [core instructions](paper_reader/SKILL.md), [Zotero reading](paper_reader/references/zotero-workflow.md), [explicit import](paper_reader/references/pdf-path-workflow.md), [analysis fields and anchors](paper_reader/references/summary-schema.md), and [batch instructions](paper_reader_batch/SKILL.md).
 

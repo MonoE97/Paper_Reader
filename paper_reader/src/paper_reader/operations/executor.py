@@ -11,6 +11,7 @@ from paper_reader.operations.execution_state import (NoteBinding, can_send, hist
 from paper_reader.operations.reconcile import reconcile_operation
 from paper_reader.operations.store import RunStore
 from paper_reader.zotero_live import _parse_headings
+from paper_reader.operations.cleanup import CleanupBinding, fresh_cleanup, expected_items
 
 
 def _fresh(plan, binding, gateway):
@@ -35,6 +36,8 @@ def _fresh(plan, binding, gateway):
 
 
 def _preflight(plan, binding, gateway, store):
+    if isinstance(binding, CleanupBinding):
+        return fresh_cleanup(plan, binding, gateway, store)
     if isinstance(binding, NoteBinding):
         return _fresh(plan, binding, gateway)
     from paper_reader.ingest.execution import fresh_import
@@ -43,6 +46,10 @@ def _preflight(plan, binding, gateway, store):
 
 def _send(plan, binding, gateway, store, key, version, started):
     op = binding.operation
+    if isinstance(binding, CleanupBinding):
+        before = expected_items(plan, binding, store)[op.target_key]
+        return (gateway.patch_cleanup_item(op.target_key, op.payload,
+                expected_version=before.version, credentials=key),)
     if isinstance(binding, NoteBinding):
         payload = ItemCreate(key=op.target_key, parent_key=op.payload.parent_key,
                             html=op.payload.html, tags=op.payload.tags)
@@ -80,6 +87,8 @@ def apply_plan(plan: ChangePlan, approval: Approval, *, gateway: ZoteroGateway,
                     continue
                 reconcile_operation(plan, binding, gateway=gateway, store=store)
                 events = history(plan, op.operation_id, store)
+                if isinstance(binding, CleanupBinding) and events[-1].state != 'verified':
+                    break
                 if not (isinstance(op, UploadAttachment) and upload_can_resume(events, store)):
                     continue
             _preflight(plan, binding, gateway, store)
@@ -121,15 +130,21 @@ def apply_plan(plan: ChangePlan, approval: Approval, *, gateway: ZoteroGateway,
                     credentials.invalidate(plan.context)
                 if exc.code in ('auth_required', 'auth_denied', 'rate_limited'):
                     break
+                if isinstance(binding, CleanupBinding):
+                    break
                 continue
             except Exception:
                 # Once started is durable, no exception can authorize another send.
                 record(plan, op.operation_id, attempt_approval, store, state='uncertain', stage=stage, error_code='write_uncertain')
+                if isinstance(binding, CleanupBinding):
+                    break
                 continue
             finally:
                 del key
             if len(results) != 1 or results[0].key != op.target_key or results[0].state == 'unknown':
                 record(plan, op.operation_id, attempt_approval, store, state='uncertain', stage=stage, error_code='write_uncertain')
+                if isinstance(binding, CleanupBinding):
+                    break
                 continue
             result, = results
             if result.state == 'failed':
@@ -138,12 +153,16 @@ def apply_plan(plan: ChangePlan, approval: Approval, *, gateway: ZoteroGateway,
                     credentials.invalidate(plan.context)
                 if result.error_code in ('auth_required', 'auth_denied', 'rate_limited'):
                     break
+                if isinstance(binding, CleanupBinding):
+                    break
                 continue
             try:
                 reconcile_operation(plan, binding, gateway=gateway, store=store)
             except WorkflowError as exc:
                 record(plan, op.operation_id, attempt_approval, store, state='uncertain',
                        stage='readback', error_code=exc.code)
+            if isinstance(binding, CleanupBinding) and history(plan, op.operation_id, store)[-1].state != 'verified':
+                break
         result = report(plan, store, selected=selected_ids)
         store.publish(result)
         return result

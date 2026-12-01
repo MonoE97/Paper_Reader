@@ -138,6 +138,21 @@
       "title": "ArtifactRef",
       "type": "object"
     },
+    "AttachmentParentPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "parent_key": {
+          "pattern": "^[A-Z0-9]{8}$",
+          "title": "Parent Key",
+          "type": "string"
+        }
+      },
+      "required": [
+        "parent_key"
+      ],
+      "title": "AttachmentParentPatch",
+      "type": "object"
+    },
     "AttachmentPayload": {
       "additionalProperties": false,
       "properties": {
@@ -760,6 +775,63 @@
       "title": "ItemPrecondition",
       "type": "object"
     },
+    "ItemTag": {
+      "additionalProperties": false,
+      "properties": {
+        "tag": {
+          "minLength": 1,
+          "title": "Tag",
+          "type": "string"
+        },
+        "type": {
+          "anyOf": [
+            {
+              "enum": [
+                0,
+                1
+              ],
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Type"
+        }
+      },
+      "required": [
+        "tag"
+      ],
+      "title": "ItemTag",
+      "type": "object"
+    },
+    "KeeperPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "collections": {
+          "items": {
+            "pattern": "^[A-Z0-9]{8}$",
+            "type": "string"
+          },
+          "title": "Collections",
+          "type": "array"
+        },
+        "tags": {
+          "items": {
+            "$ref": "#/$defs/ItemTag"
+          },
+          "title": "Tags",
+          "type": "array"
+        }
+      },
+      "required": [
+        "collections",
+        "tags"
+      ],
+      "title": "KeeperPatch",
+      "type": "object"
+    },
     "LibraryContext": {
       "additionalProperties": false,
       "properties": {
@@ -799,6 +871,87 @@
         "library_id"
       ],
       "title": "LibraryContext",
+      "type": "object"
+    },
+    "MoveAttachment": {
+      "additionalProperties": false,
+      "properties": {
+        "before": {
+          "$ref": "#/$defs/ItemPrecondition"
+        },
+        "blockers": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Blockers",
+          "type": "array"
+        },
+        "depends_on": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            "type": "string"
+          },
+          "title": "Depends On",
+          "type": "array"
+        },
+        "evidence": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "operation_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Operation Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/AttachmentParentPatch"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "subject_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Subject Id",
+          "type": "string"
+        },
+        "subject_title": {
+          "minLength": 1,
+          "title": "Subject Title",
+          "type": "string"
+        },
+        "target_key": {
+          "pattern": "^[A-Z0-9]{8}$",
+          "title": "Target Key",
+          "type": "string"
+        },
+        "type": {
+          "const": "move_attachment",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "subject_id",
+        "subject_title",
+        "depends_on",
+        "target_key",
+        "before",
+        "reason",
+        "blockers",
+        "evidence",
+        "type",
+        "payload"
+      ],
+      "title": "MoveAttachment",
       "type": "object"
     },
     "NotePayload": {
@@ -1009,6 +1162,181 @@
       "title": "PredecessorPrecondition",
       "type": "object"
     },
+    "TrashItem": {
+      "additionalProperties": false,
+      "properties": {
+        "before": {
+          "$ref": "#/$defs/ItemPrecondition"
+        },
+        "blockers": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Blockers",
+          "type": "array"
+        },
+        "depends_on": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            "type": "string"
+          },
+          "title": "Depends On",
+          "type": "array"
+        },
+        "evidence": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "operation_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Operation Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/TrashPatch"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "subject_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Subject Id",
+          "type": "string"
+        },
+        "subject_title": {
+          "minLength": 1,
+          "title": "Subject Title",
+          "type": "string"
+        },
+        "target_key": {
+          "pattern": "^[A-Z0-9]{8}$",
+          "title": "Target Key",
+          "type": "string"
+        },
+        "type": {
+          "const": "trash_item",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "subject_id",
+        "subject_title",
+        "depends_on",
+        "target_key",
+        "before",
+        "reason",
+        "blockers",
+        "evidence",
+        "type",
+        "payload"
+      ],
+      "title": "TrashItem",
+      "type": "object"
+    },
+    "TrashPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "deleted": {
+          "const": true,
+          "default": true,
+          "title": "Deleted",
+          "type": "boolean"
+        }
+      },
+      "title": "TrashPatch",
+      "type": "object"
+    },
+    "UpdateKeeper": {
+      "additionalProperties": false,
+      "properties": {
+        "before": {
+          "$ref": "#/$defs/ItemPrecondition"
+        },
+        "blockers": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Blockers",
+          "type": "array"
+        },
+        "depends_on": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            "type": "string"
+          },
+          "title": "Depends On",
+          "type": "array"
+        },
+        "evidence": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "operation_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Operation Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/KeeperPatch"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "subject_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Subject Id",
+          "type": "string"
+        },
+        "subject_title": {
+          "minLength": 1,
+          "title": "Subject Title",
+          "type": "string"
+        },
+        "target_key": {
+          "pattern": "^[A-Z0-9]{8}$",
+          "title": "Target Key",
+          "type": "string"
+        },
+        "type": {
+          "const": "update_keeper",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "subject_id",
+        "subject_title",
+        "depends_on",
+        "target_key",
+        "before",
+        "reason",
+        "blockers",
+        "evidence",
+        "type",
+        "payload"
+      ],
+      "title": "UpdateKeeper",
+      "type": "object"
+    },
     "UploadAttachment": {
       "additionalProperties": false,
       "properties": {
@@ -1169,6 +1497,9 @@
             "create_attachment": "#/$defs/CreateAttachment",
             "create_note": "#/$defs/CreateNote",
             "create_parent": "#/$defs/CreateParent",
+            "move_attachment": "#/$defs/MoveAttachment",
+            "trash_item": "#/$defs/TrashItem",
+            "update_keeper": "#/$defs/UpdateKeeper",
             "upload_attachment": "#/$defs/UploadAttachment"
           },
           "propertyName": "type"
@@ -1188,6 +1519,15 @@
           },
           {
             "$ref": "#/$defs/CreateNote"
+          },
+          {
+            "$ref": "#/$defs/UpdateKeeper"
+          },
+          {
+            "$ref": "#/$defs/MoveAttachment"
+          },
+          {
+            "$ref": "#/$defs/TrashItem"
           }
         ]
       },

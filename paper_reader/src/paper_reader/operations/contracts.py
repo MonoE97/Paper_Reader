@@ -14,7 +14,8 @@ from paper_reader.contracts import (
     ArtifactRef, NonNegativeInt, PortableIdentifier, PositiveInt, Rfc3339Utc, Sha256, StrictContractModel,
 )
 from paper_reader.ingest.contracts import IdentificationProposal, ImportDetails, ImportItemType
-from paper_reader.official.models import ItemKey, JsonObject, LibraryContext, Text
+from paper_reader.official.models import (AttachmentParentPatch, CollectionSnapshot, ItemKey,
+    ItemSnapshot, JsonObject, KeeperPatch, LibraryContext, Text, TrashPatch)
 
 ArtifactRole: TypeAlias = Literal["source", "evidence", "review", "note", "preview", "readback"]
 ErrorCode: TypeAlias = Literal[
@@ -138,8 +139,44 @@ class CreateNote(OperationFields):
     payload: NotePayload
 
 
+class CleanupPdf(StrictContractModel):
+    key: ItemKey
+    source: PdfSource
+    annotations: tuple[ItemSnapshot, ...]
+
+
+class CleanupPair(StrictContractModel):
+    keeper: ItemSnapshot
+    discard: ItemSnapshot
+    keeper_children: tuple[ItemSnapshot, ...]
+    discard_children: tuple[ItemSnapshot, ...]
+    pdfs: tuple[CleanupPdf, ...]
+    collections: tuple[CollectionSnapshot, ...]
+
+
+class CleanupOperation(OperationFields):
+    before: ItemPrecondition
+    evidence: ArtifactRef
+
+
+class UpdateKeeper(CleanupOperation):
+    type: Literal['update_keeper']
+    payload: KeeperPatch
+
+
+class MoveAttachment(CleanupOperation):
+    type: Literal['move_attachment']
+    payload: AttachmentParentPatch
+
+
+class TrashItem(CleanupOperation):
+    type: Literal['trash_item']
+    payload: TrashPatch
+
+
 ChangeOperation: TypeAlias = Annotated[
-    CreateParent | AddToCollections | CreateAttachment | UploadAttachment | CreateNote,
+    CreateParent | AddToCollections | CreateAttachment | UploadAttachment | CreateNote
+    | UpdateKeeper | MoveAttachment | TrashItem,
     Field(discriminator="type"),
 ]
 
@@ -182,6 +219,8 @@ class ChangePlan(StrictContractModel):
         if len(creators) != len(creates):
             raise ValueError("create operations must have distinct target keys")
         for op in self.operations:
+            if isinstance(op, CleanupOperation) and op.evidence not in self.inputs:
+                raise ValueError('cleanup evidence must be bound by plan inputs')
             parent_key = op.payload.parent_key if isinstance(op, (CreateNote, CreateAttachment)) else None
             before_key = parent_key or op.target_key
             if isinstance(op.before, ItemPrecondition):

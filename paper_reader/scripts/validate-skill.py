@@ -138,6 +138,7 @@ REQUIRED_PATHS = [
     "src/paper_reader/operations/contracts.py",
     "src/paper_reader/operations/store.py",
     "src/paper_reader/operations/planner.py",
+    "src/paper_reader/operations/cleanup.py",
     "src/paper_reader/operations/preview.py",
     "src/paper_reader/operations/execution_state.py",
     "src/paper_reader/operations/executor.py",

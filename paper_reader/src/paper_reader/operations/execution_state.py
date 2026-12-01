@@ -9,6 +9,7 @@ from paper_reader.operations.contracts import (
     Approval, ChangePlan, CreateNote, ExecutionReport, ItemPrecondition,
     ErrorCode, OperationEvent, OperationResult, OperationStage, OperationState, WorkflowError,
     AddToCollections, UploadAttachment,
+    CleanupOperation,
 )
 from paper_reader.operations.planner import _load_candidate
 from paper_reader.operations.preview import validate_plan_artifacts
@@ -26,6 +27,9 @@ class NoteBinding:
 def validate_plan(plan: ChangePlan, store: RunStore) -> tuple[NoteBinding, ...]:
     plan = ChangePlan.model_validate_json(canonical_json_bytes(plan))
     validate_plan_artifacts(plan, store)
+    if any(isinstance(op, CleanupOperation) for op in plan.operations):
+        from paper_reader.operations.cleanup import bind_cleanup
+        return bind_cleanup(plan, store)
     if plan.import_details is not None:
         from paper_reader.ingest.execution import bind_import
         return bind_import(plan, store)
@@ -102,7 +106,7 @@ def needs_reconciliation(events: tuple[OperationEvent, ...]) -> bool:
 def operation_stages(operation):
     if isinstance(operation, UploadAttachment):
         return ('upload_authorize', 'upload_transfer', 'upload_register')
-    return ('patch',) if isinstance(operation, AddToCollections) else ('create',)
+    return ('patch',) if isinstance(operation, (AddToCollections, CleanupOperation)) else ('create',)
 
 
 def upload_can_resume(events, store):

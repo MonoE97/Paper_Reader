@@ -69,6 +69,7 @@ uv run python scripts/validate-skill.py .
 - batch：`preview`、`approve`、`apply`。使用已有核心计划与精确请求 UUID，不新增 LLM worker/lease 调度器。
 - operational stdout 是一份严格的 `.command-result.v3` JSON；help/version 为可读文本。历史或未知生命周期制品在新命令中拒绝，不自动迁移或 fallback。
 - `paper_reader.services` 提供可复用接口；薄 CLI 复用既有分析与唯一执行器，batch 仅消费命令 envelope 和核心引用。
+- 显式重复清理通过 `services.plan_cleanup` 接收已选定的 keeper/discard 快照，保留不同 PDF 和原笔记、合入已批准的有效分类/标签，再把重复 parent 移入 Zotero 回收站。复用现有 preview/approve/apply/reconcile，不自动选择保留项或永久删除。
 
 详见 [核心 Skill](paper_reader/SKILL.md)、[Zotero 阅读](paper_reader/references/zotero-workflow.md)、[显式 PDF 入库](paper_reader/references/pdf-path-workflow.md)、[分析字段与锚点](paper_reader/references/summary-schema.md) 和 [batch Skill](paper_reader_batch/SKILL.md)。
 

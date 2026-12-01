@@ -12,6 +12,7 @@ from paper_reader.official.models import (
     CollectionSnapshot, HttpResponse, HttpTransport, ItemData, ItemKey, ItemSnapshot,
     ItemCreate, ItemWriteResult, JsonObject, LibraryContext,
     ParentCreate, AttachmentCreate, ItemPatch,
+    CleanupPatch,
 )
 from paper_reader.official.files import file_url_to_path
 from paper_reader.operations.contracts import WorkflowError
@@ -238,6 +239,19 @@ class OfficialZoteroClient:
         return request_upload(self, attachment_key, source, filename=filename,
                               expected_file_md5=expected_file_md5, credentials=credentials)
 
+    def patch_cleanup_item(self, key: str, patch: CleanupPatch, *, expected_version: int,
+                           credentials: SecretStr) -> ItemWriteResult:
+        from paper_reader.official.uploads import write_response, write_headers, item_result
+        key = _KEY.validate_python(key, strict=True)
+        patch = TypeAdapter(CleanupPatch).validate_json(patch.model_dump_json())
+        if type(expected_version) is not int or expected_version < 0:
+            raise WorkflowError('verification_failed', 'invalid patch version')
+        response = write_response(self, 'PATCH', self._prefix + f'items/{key}',
+            headers={**write_headers(self.context, credentials), 'Content-Type': 'application/json',
+                     'If-Unmodified-Since-Version': str(expected_version)},
+            body=patch.model_dump_json(by_alias=True, exclude_none=True).encode())
+        return item_result(response, self.context, key)
+
     def send_upload(self, permit, source):
         from paper_reader.official.uploads import send_upload
         return send_upload(self, permit, source)
@@ -309,9 +323,10 @@ class OfficialZoteroClient:
             raise WorkflowError('verification_failed', 'key lookup returned a different item')
         return True
 
-    def get_children(self, key: str) -> tuple[ItemSnapshot, ...]:
+    def get_children(self, key: str, *, include_trashed: bool = False) -> tuple[ItemSnapshot, ...]:
         key = _KEY.validate_python(key, strict=True)
-        children = tuple(_item(raw) for raw in self._pages(f'items/{key}/children'))
+        query = {'includeTrashed': 1} if include_trashed else {}
+        children = tuple(_item(raw) for raw in self._pages(f'items/{key}/children', **query))
         if any(child.data.parent_key != key for child in children):
             raise WorkflowError('verification_failed', 'child belongs to a different parent')
         return children
