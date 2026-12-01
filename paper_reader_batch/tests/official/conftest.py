@@ -35,6 +35,8 @@ def batch(api, tmp_path):
             artifact=c.CoreArtifactRef(role='zotero-plan', path='plan.json', sha256=sha256_bytes(raw), size_bytes=len(raw)))
         refs.append(ref)
         previews[name] = {'plan': ref.artifact.model_dump(mode='json'), 'context': {}, 'content': [],
+            'subjects': [{'subject_id': name, 'title': f'Paper {name}', 'status': 'ready',
+                'reasons': ['已核对论文证据。'], 'operation_ids': [f'op_{name}']}],
             'operations': [{'operation_id': f'op_{name}', 'subject_id': name, 'subject_title': f'Paper {name}',
                 'type': 'create_note', 'reason': '已核对论文证据。', 'blockers': [], 'depends_on': [],
                 'payload': {'html': '<h1>完整笔记</h1>'}}], 'import_details': None}

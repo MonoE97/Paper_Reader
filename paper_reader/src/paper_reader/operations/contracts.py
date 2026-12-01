@@ -258,12 +258,21 @@ class Approval(StrictContractModel):
         return self
 
 
+class PreviewSubject(StrictContractModel):
+    subject_id: PortableIdentifier
+    title: Text
+    status: Literal["ready", "blocked", "skipped"]
+    reasons: tuple[Text, ...]
+    operation_ids: tuple[PortableIdentifier, ...]
+
+
 class PlanPreview(StrictContractModel):
     plan: ArtifactRef
     context: LibraryContext
     operations: tuple[ChangeOperation, ...]
     content: tuple[ArtifactRef, ...]
     import_details: ImportDetails | None = None
+    subjects: tuple[PreviewSubject, ...]
 
 
 OperationStage: TypeAlias = Literal[

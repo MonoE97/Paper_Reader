@@ -9,7 +9,7 @@ from paper_reader.operations.contracts import (
     Approval, ChangePlan, CreateNote, ExecutionReport, ItemPrecondition,
     ErrorCode, OperationEvent, OperationResult, OperationStage, OperationState, WorkflowError,
     AddToCollections, UploadAttachment,
-    CleanupOperation,
+    CleanupOperation, CleanupPair, CreateParent, CreateAttachment, MoveAttachment, TrashItem, UpdateKeeper,
 )
 from paper_reader.operations.planner import _load_candidate
 from paper_reader.operations.preview import validate_plan_artifacts
@@ -24,7 +24,21 @@ class NoteBinding:
     attachment: ItemSnapshot
 
 
-def validate_plan(plan: ChangePlan, store: RunStore) -> tuple[NoteBinding, ...]:
+@dataclass(frozen=True)
+class ImportBinding:
+    operation: CreateParent | AddToCollections | CreateAttachment | UploadAttachment
+
+
+@dataclass(frozen=True)
+class CleanupBinding:
+    operation: UpdateKeeper | MoveAttachment | TrashItem
+    pair: CleanupPair
+
+
+OperationBinding = NoteBinding | ImportBinding | CleanupBinding
+
+
+def validate_plan(plan: ChangePlan, store: RunStore) -> tuple[OperationBinding, ...]:
     plan = ChangePlan.model_validate_json(canonical_json_bytes(plan))
     validate_plan_artifacts(plan, store)
     if any(isinstance(op, CleanupOperation) for op in plan.operations):
@@ -182,10 +196,21 @@ def history(plan: ChangePlan, operation_id: str, store: RunStore) -> tuple[Opera
     return events
 
 
+def histories(plan, operation_ids, store: RunStore) -> dict[str, tuple[OperationEvent, ...]]:
+    # Injected stores may implement only the single-operation RunStore protocol.
+    read_many = getattr(store, 'events_many', None)
+    if read_many is None:
+        return {key: history(plan, key, store) for key in operation_ids}
+    journals = read_many(operation_ids)
+    for key, events in journals.items():
+        _validate_events(plan, key, events, store)
+    return journals
+
+
 def record(plan: ChangePlan, operation_id: str, approval: Approval, store: RunStore, *, state: OperationState,
            stage: OperationStage = 'create', attempt_id: str | None = None, readback: ArtifactRef | None = None,
            error_code: ErrorCode | None = None, confirmation_ref: str | None = None) -> OperationEvent:
-    events = history(plan, operation_id, store)
+    events = store.events(operation_id)
     head = canonical_json_sha256(events[-1]) if events else None
     event = OperationEvent(schema_version='paper_reader.zotero-event.v3', operation_id=operation_id,
         stage=stage, seq=len(events) + 1, previous_digest=head, state=state,
@@ -199,10 +224,10 @@ def record(plan: ChangePlan, operation_id: str, approval: Approval, store: RunSt
 
 def report(plan: ChangePlan, store: RunStore, *, selected: tuple[str, ...] | None = None) -> ExecutionReport:
     results = []
-    for op in plan.operations:
-        if selected is not None and op.operation_id not in selected:
-            continue
-        events = history(plan, op.operation_id, store)
+    operations = [op for op in plan.operations if selected is None or op.operation_id in selected]
+    journals = histories(plan, (op.operation_id for op in operations), store)
+    for op in operations:
+        events = journals[op.operation_id]
         last = events[-1] if events else None
         state = last.state if last else 'planned'
         if state == 'started':

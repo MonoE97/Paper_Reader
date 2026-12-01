@@ -13,7 +13,7 @@ from paper_reader.ingest.contracts import (
 )
 from paper_reader.ingest.duplicates import match_duplicates, normalized_identifier, normalized_text
 from paper_reader.ingest.identify import DOI_PATTERN, inspect_pdf
-from paper_reader.official.files import fingerprint_pdf
+from paper_reader.official.files import attachment_fingerprint, fingerprint_pdf
 from paper_reader.official.models import CollectionSnapshot, ItemSnapshot, ZoteroGateway
 from paper_reader.operations.contracts import (
     AddToCollections, AttachmentPayload, ChangePlan, CollectionsPayload, CreateAttachment, CreateParent,
@@ -174,12 +174,7 @@ def _inventory(proposal: IdentificationProposal, source: PdfSource, gateway: Zot
                 raise WorkflowError('plan_stale', 'candidate attachment has a different parent')
             if len(attachments) >= LIMITS.artifact_tree_max_members:
                 raise WorkflowError('resource_limit', 'candidate attachments exceed member limit')
-            try:
-                pdf = fingerprint_pdf(gateway.get_file_path(child.key))
-            except WorkflowError as exc:
-                if exc.code != 'attachment_unavailable':
-                    raise
-                pdf = None
+            pdf = attachment_fingerprint(gateway, child.key)
             attachments.append(AttachmentEvidence(attachment_key=child.key, parent_key=item.key, source=pdf))
     return inventory, tuple(attachments)
 

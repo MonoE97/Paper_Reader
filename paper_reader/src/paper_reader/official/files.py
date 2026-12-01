@@ -4,6 +4,7 @@ import re
 from urllib.parse import unquote, urlsplit
 
 from paper_reader.analysis.contracts import PdfSource
+from paper_reader.official.models import ZoteroGateway
 from paper_reader.operations.contracts import WorkflowError
 from paper_reader.resource_policy import V2_RESOURCE_POLICY
 from paper_reader.storage import fingerprint_resolved_source
@@ -37,3 +38,13 @@ def fingerprint_pdf(path: Path) -> PdfSource:
         raise WorkflowError('attachment_unavailable', 'PDF is unavailable or changed while reading') from None
     return PdfSource(resolved_path=value.resolved_path, size_bytes=value.size_bytes,
                      sha256=value.sha256, device=value.device, inode=value.inode)
+
+
+def attachment_fingerprint(gateway: ZoteroGateway, key: str) -> PdfSource | None:
+    """An attachment can be visible in Zotero before its file is available here."""
+    try:
+        return fingerprint_pdf(gateway.get_file_path(key))
+    except WorkflowError as exc:
+        if exc.code != 'attachment_unavailable':
+            raise
+        return None

@@ -1,10 +1,11 @@
-"""Read-only result discovery; only full note validation can verify a write."""
+"""Read effects from Zotero and journal the outcome of the original attempt."""
 from paper_reader.note import REQUIRED_SECTIONS, FORBIDDEN_RENDERED_HEADINGS
 from paper_reader.contracts import VerificationCheck
 from paper_reader.note_hash import note_html_sha256
 from paper_reader.official.models import ZoteroGateway
-from paper_reader.operations.contracts import Approval, ChangePlan, WorkflowError
-from paper_reader.operations.execution_state import NoteBinding, history, needs_reconciliation, record, report, validate_plan
+from paper_reader.operations.contracts import ChangePlan, WorkflowError
+from paper_reader.operations.execution_state import (CleanupBinding, NoteBinding, OperationBinding,
+    histories, history, needs_reconciliation, record, report, validate_plan)
 from paper_reader.operations.store import RunStore
 from paper_reader.storage import canonical_json_bytes
 from paper_reader.zotero_live import _parse_headings
@@ -50,55 +51,43 @@ def observe_note(binding: NoteBinding, *, gateway: ZoteroGateway):
     return proof, state, code
 
 
-def reconcile_note(plan: ChangePlan, binding: NoteBinding, *, gateway: ZoteroGateway, store: RunStore):
+def reconcile_operation(plan: ChangePlan, binding: OperationBinding, *, gateway: ZoteroGateway, store: RunStore):
+    from paper_reader.ingest.execution import observe_import
+    from paper_reader.operations.cleanup import observe_cleanup
     op = binding.operation
     events = history(plan, op.operation_id, store)
     if not needs_reconciliation(events):
-        return
-    approval = store.load(events[-1].approval)
-    assert isinstance(approval, Approval)  # history has checked the persisted type.
+        return events[-1] if events else None
     if gateway.context != plan.context:
         raise WorkflowError('instance_changed', 'plan belongs to another instance/library')
-    proof, state, code = observe_note(binding, gateway=gateway)
-    if not proof['matches'] and any(e.state == 'verified' for e in events):
-        state, code = 'blocked', 'verification_failed'
+    if isinstance(binding, NoteBinding):
+        proof, state, code = observe_note(binding, gateway=gateway)
+        if not proof['matches'] and any(e.state == 'verified' for e in events):
+            state, code = 'blocked', 'verification_failed'
+    elif isinstance(binding, CleanupBinding):
+        proof, state, code = observe_cleanup(plan, binding, gateway, store)
+    else:
+        proof, state, code = observe_import(plan, op, gateway, store)
     readback = store.publish_bytes(canonical_json_bytes(proof), role='readback')
-    if (events[-1].state, events[-1].error_code, events[-1].readback) != (state, code, readback):
-        record(plan, op.operation_id, approval, store, state=state, stage='readback', readback=readback, error_code=code)
+    last = events[-1]
+    if (last.state, last.error_code, last.readback) == (state, code, readback):
+        return last
+    return record(plan, op.operation_id, store.load(last.approval), store,
+                  state=state, stage='readback', readback=readback, error_code=code)
 
 
 def reconcile_plan(plan: ChangePlan, *, gateway: ZoteroGateway, store: RunStore):
     bindings = validate_plan(plan, store)
-    for binding in bindings:
-        history(plan, binding.operation.operation_id, store)
+    ids = tuple(b.operation.operation_id for b in bindings)
+    histories(plan, ids, store)
     if gateway.context != plan.context:
         raise WorkflowError('instance_changed', 'plan belongs to another instance/library')
     with store.library_lock(plan.context):
+        journals = histories(plan, ids, store)
         for binding in bindings:
-            if history(plan, binding.operation.operation_id, store):
+            if journals[binding.operation.operation_id]:
                 store.bind_operation(plan, binding.operation.operation_id)
                 reconcile_operation(plan, binding, gateway=gateway, store=store)
         result = report(plan, store)
         store.publish(result)
         return result
-
-
-def reconcile_operation(plan, binding, *, gateway, store):
-    if isinstance(binding, NoteBinding):
-        return reconcile_note(plan, binding, gateway=gateway, store=store)
-    from paper_reader.ingest.execution import observe_import
-    from paper_reader.operations.cleanup import CleanupBinding, observe_cleanup
-    op = binding.operation
-    events = history(plan, op.operation_id, store)
-    if not needs_reconciliation(events):
-        return
-    if gateway.context != plan.context:
-        raise WorkflowError('instance_changed', 'plan belongs to another instance')
-    if isinstance(binding, CleanupBinding):
-        proof, state, code = observe_cleanup(plan, binding, gateway, store)
-    else:
-        proof, state, code = observe_import(plan, op, gateway, store)
-    readback = store.publish_bytes(canonical_json_bytes(proof), role='readback')
-    if (events[-1].state, events[-1].error_code, events[-1].readback) != (state, code, readback):
-        record(plan, op.operation_id, store.load(events[-1].approval), store,
-               state=state, stage='readback', readback=readback, error_code=code)

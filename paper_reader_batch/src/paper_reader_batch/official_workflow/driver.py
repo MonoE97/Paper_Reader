@@ -4,7 +4,7 @@ from pathlib import Path
 from paper_reader_batch.official_workflow.client import CoreProcessClient, CoreProcessLost, check_reference
 from paper_reader_batch.official_workflow.contracts import (ApplyRequest, ApproveRequest, BatchEvent,
     BatchManifest, BatchPreview, BoundApprovalRef, BoundArtifactRef, PreviewEntry)
-from paper_reader_batch.official_workflow.report import build_report, subject_operations
+from paper_reader_batch.official_workflow.report import build_report
 from paper_reader_batch.official_workflow.store import BatchStore
 from paper_reader_batch.v2_errors import BatchRuntimeError
 from paper_reader_batch.v2_json import canonical_json_bytes, canonical_sha256
@@ -38,6 +38,7 @@ class BatchDriver:
         return args
 
     def preview(self, plan_refs: tuple[BoundArtifactRef, ...]) -> BatchPreview:
+        self.store.check_manifest()
         if plan_refs != self.manifest.plan_refs:
             raise BatchRuntimeError('manifest_changed', 'preview must cover the entire manifest')
         for ref in plan_refs:
@@ -48,7 +49,7 @@ class BatchDriver:
             if result.data.get('plan') != ref.artifact.model_dump(mode='json'):
                 raise BatchRuntimeError('core_reference_changed', 'preview plan reference differs')
             entry = PreviewEntry(reference=ref, preview=result.data)
-            ids = subject_operations(entry).keys()
+            ids = {subject.subject_id for subject in entry.subjects}
             if subjects.intersection(ids):
                 raise BatchRuntimeError('subject_ambiguous', 'subject appears in multiple plans')
             subjects.update(ids)
@@ -59,31 +60,42 @@ class BatchDriver:
         return BatchEvent(schema_version='paper_reader_batch.event.v3', request_id=request_id,
             manifest_sha256=self.store.manifest_sha256, request_fingerprint=canonical_sha256(request), request=request)
 
+    def _recorded_approvals(self, event):
+        receipt = self.store.result(event)
+        if receipt is None:
+            raise BatchRuntimeError('approval_uncertain', 'approval_uncertain: inspect partial approval receipts before a new explicit request')
+        for ref in (*self.manifest.plan_refs, *receipt.approval_refs):
+            check_reference(ref)
+        return receipt.approval_refs
+
     def approve(self, preview: BatchPreview, *, selected_subject_ids: tuple[str, ...],
                 expected_preview_sha256: str, confirmation_ref: str, request_id: str) -> tuple[BoundApprovalRef, ...]:
         preview = BatchPreview.model_validate_json(canonical_json_bytes(preview))
-        if preview.sha256 != expected_preview_sha256 or preview != self.preview(self.manifest.plan_refs):
+        if preview.sha256 != expected_preview_sha256 or preview.manifest_sha256 != self.store.manifest_sha256:
             raise BatchRuntimeError('preview_changed', 'entire preview must match the confirmed digest')
-        subjects = {s for entry in preview.plans for s in subject_operations(entry)}
+        event = self._event(request_id, ApproveRequest(command='approve', preview=preview,
+            selected_subject_ids=selected_subject_ids, confirmation_ref=confirmation_ref))
+        if self.store._check(event) is not None:
+            # An in-flight caller may still be publishing its receipt under the same batch lock.
+            with self.store.request(event):
+                return self._recorded_approvals(event)
+        if preview != self.preview(self.manifest.plan_refs):
+            raise BatchRuntimeError('preview_changed', 'entire preview must match the confirmed digest')
+        subjects = {s.subject_id for entry in preview.plans for s in entry.subjects if s.status == 'ready'}
         selected = set(selected_subject_ids)
         if len(selected) != len(selected_subject_ids) or selected - subjects:
-            raise BatchRuntimeError('selection_invalid', 'selection must name unique known subjects')
+            raise BatchRuntimeError('selection_invalid', 'selection must name unique ready subjects')
         if not selected:
             return ()
         if not confirmation_ref.strip():
             raise BatchRuntimeError('confirmation_required', 'explicit content confirmation required')
-        event = self._event(request_id, ApproveRequest(command='approve', preview=preview,
-            selected_subject_ids=selected_subject_ids, confirmation_ref=confirmation_ref))
         with self.store.request(event) as replayed:
-            previous = self.store.result(event)
-            if previous is not None:
-                return previous.approval_refs
             if replayed:
-                raise BatchRuntimeError('approval_uncertain', 'approval_uncertain: inspect partial approval receipts before a new explicit request')
+                return self._recorded_approvals(event)
             approvals = []
             for entry in preview.plans:
-                ids = tuple(op['operation_id'] for subject, ops in subject_operations(entry).items()
-                            if subject in selected for op in ops)
+                chosen = {oid for subject in entry.subjects if subject.subject_id in selected for oid in subject.operation_ids}
+                ids = tuple(op['operation_id'] for op in entry.preview['operations'] if op['operation_id'] in chosen)
                 if not ids:
                     continue
                 ref = entry.reference
@@ -146,16 +158,16 @@ class BatchDriver:
         for entry, ref in zip(status, plan_refs):
             selected_ids = set(entry['selected_operation_ids'])
             shown = next(p for p in preview.plans if p.reference == ref)
-            groups = subject_operations(shown)
-            available = {op['operation_id'] for ops in groups.values() for op in ops}
+            groups = [subject for subject in shown.subjects if subject.status == 'ready']
+            available = {operation_id for subject in groups for operation_id in subject.operation_ids}
             if not selected_ids or selected_ids - available or len(selected_ids) != len(entry['selected_operation_ids']):
                 raise BatchRuntimeError('approval_mismatch', 'core selection names unknown or duplicate operations')
-            for subject, ops in groups.items():
-                ids = {op['operation_id'] for op in ops}
+            for subject in groups:
+                ids = set(subject.operation_ids)
                 if ids.intersection(selected_ids):
                     if not ids.issubset(selected_ids):
                         raise BatchRuntimeError('approval_mismatch', 'batch requires complete subject selections')
-                    selection.add(subject)
+                    selection.add(subject.subject_id)
         with self.store.request(event) as replayed:
             if not replayed:
                 try:

@@ -49,7 +49,7 @@ uv run paper_reader plan preview --run-root <run-root> --coordination-root <skil
 
 ## Preview, human confirmation and apply
 
-Show the exact target, title, tags, operations, brief reasons, blockers and full content from the preview's note references. The Markdown and HTML are both inspectable. Capture human confirmation only after presenting this exact material. Do not infer approval from the original reading request or from Zotero's native grant.
+Show the exact target, title, tags, operations, brief reasons, blockers and full content from the preview's note references. The Markdown and HTML are both inspectable. The preview’s `subjects` lists each paper or cleanup pair, its status and the operation IDs included in that selection. Capture human confirmation only after presenting this exact material. Do not infer approval from the original reading request or from Zotero's native grant.
 
 ```bash
 uv run paper_reader plan approve --run-root <run-root> --coordination-root <skill-root>/.paper_reader_official --plan <plan-relative-path> --plan-sha256 <preview-plan-sha256> --operation-id <selected-operation-id> --confirmation-ref <non-sensitive-confirmation-id>

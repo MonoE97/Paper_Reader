@@ -2,10 +2,11 @@
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import Field, JsonValue, TypeAdapter, model_validator
 
 from paper_reader_batch.v2_contracts import NonEmptyString, Sha256, StrictModel, UuidString, Rfc3339Utc
-from paper_reader_batch.v2_json import canonical_sha256
+from paper_reader_batch.v2_errors import BatchRuntimeError
+from paper_reader_batch.v2_json import canonical_json_bytes, canonical_sha256
 
 
 class CoreArtifactRef(StrictModel):
@@ -72,9 +73,39 @@ class BatchManifest(StrictModel):
         return self
 
 
+class PreviewSubject(StrictModel):
+    """Only the public fields used for display and selection across the CLI boundary."""
+    subject_id: NonEmptyString
+    title: NonEmptyString
+    status: Literal['ready', 'blocked', 'skipped']
+    reasons: Annotated[tuple[NonEmptyString, ...], Field(min_length=1)]
+    operation_ids: tuple[NonEmptyString, ...]
+
+
+_SUBJECTS = TypeAdapter(Annotated[tuple[PreviewSubject, ...], Field(min_length=1)])
+
+
 class PreviewEntry(StrictModel):
     reference: BoundArtifactRef
     preview: dict[str, JsonValue]
+
+    @property
+    def subjects(self) -> tuple[PreviewSubject, ...]:
+        # Historical request fingerprints retain their exact, opaque preview. Only fresh selections need this view.
+        try:
+            subjects = _SUBJECTS.validate_json(canonical_json_bytes(self.preview['subjects']))
+            ids = [operation_id for s in subjects for operation_id in s.operation_ids]
+            operations = self.preview['operations']
+            if not isinstance(operations, list):
+                raise ValueError('expected preview operations')
+            operation_ids = {op['operation_id'] for op in operations}
+            if (len({s.subject_id for s in subjects}) != len(subjects)
+                    or any(s.status == 'ready' and not s.operation_ids for s in subjects)
+                    or len(ids) != len(operation_ids) or len(operations) != len(ids) or set(ids) != operation_ids):
+                raise ValueError('subject selections must partition the shown operations')
+        except (KeyError, TypeError, ValueError):
+            raise BatchRuntimeError('core_response_invalid', 'invalid core selection projection') from None
+        return subjects
 
 
 class BatchPreview(StrictModel):

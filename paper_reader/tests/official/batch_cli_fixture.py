@@ -17,6 +17,17 @@ cases = json.loads(path.read_text())
 def live(plan):
     case = next(case for case in cases if case['run_id'] == plan.run_id)
     store = FileRunStore(Path(case['run_root']), coordination_root=Path(sys.argv[sys.argv.index('--coordination-root') + 1]))
+    if 'items' in case:
+        from paper_reader.official.client import OfficialZoteroClient
+        from test_cleanup import CleanupTransport
+        transport = CleanupTransport(plan.context, case['items'],
+            {key: Path(filename) for key, filename in case['files'].items()}, store)
+        transport.plan = plan
+        def record_patch(key, patch):
+            case['writes'].append([key, patch])
+            path.write_text(json.dumps(cases))
+        transport.hook = record_patch
+        return OfficialZoteroClient(plan.context, transport)
     parent = ItemSnapshot.model_validate_json(json.dumps(case['parent']))
     children = tuple(ItemSnapshot.model_validate_json(json.dumps(c)) for c in case['children'])
     gateway = FakeGateway(plan.context, parent, children, Path(case['pdf_path']))

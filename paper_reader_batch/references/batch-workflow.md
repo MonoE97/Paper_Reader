@@ -4,7 +4,7 @@
 
 ## Input directory and manifest
 
-Create a fresh existing batch directory under `runs/YYYY-MM-DD/<new-batch-id>/`. It owns `manifest.json`, `.batch.lock`, and `requests/<UUID>/{intent.json,approvals/<sequence>.json,result.json}`. The manifest is immutable and all request files are no-replace. Keep the directory for replay/recovery; do not move or edit its contents while running. No worker lease or background scheduler is installed.
+Create a fresh existing batch directory under `runs/YYYY-MM-DD/<new-batch-id>/`. It owns `manifest.json`, `manifest.sha256`, `.batch.lock`, and `requests/<UUID>/{intent.json,approvals/<sequence>.json,result.json}`. The first recorded request binds the manifest’s validated JSON content in `manifest.sha256`. An older batch uses the digest already recorded in its requests. Indentation and object key order are immaterial. Request files are no-replace. Keep the directory for replay/recovery; do not move or edit its contents while running. No worker lease or background scheduler is installed.
 
 `manifest.json` has this shape; replace placeholders with actual core command outputs. A core reference includes all returned ArtifactRef fields, including media_type when present. Obtain run_id from plan data and the plan artifact from its command result.
 
@@ -33,13 +33,13 @@ The manifest cannot be hand-guessed from titles or candidate paths. Same library
 uv run paper_reader_batch preview --manifest <batch-root>/manifest.json --run-root <batch-root>
 ```
 
-The one JSON response has `data.preview` and `data.preview_sha256`. Save the whole `data` object as a separate fresh preview JSON file; do not pass the outer command-result envelope to approve. Show the entire preview, core note Markdown/HTML content and brief reasons. Read note artifact references through their run root. Obtain human confirmation and explicit subject selection before approval. `subject_id` comes from core preview operations, not a filename.
+The one JSON response has `data.preview` and `data.preview_sha256`. Save the whole `data` object as a separate fresh preview JSON file; do not pass the outer command-result envelope to approve. Show the entire preview, core note Markdown/HTML content and brief reasons. Read note artifact references through their run root. Obtain human confirmation and explicit subject selection before approval. Choose `subject_id` from the entries marked `ready` in `data.preview.plans[].preview.subjects`. Each cleanup pair has its own entry. A blocked or skipped paper shows its reason alongside the other entries.
 
 ```bash
 uv run paper_reader_batch approve --manifest <batch-root>/manifest.json --run-root <batch-root> --preview <saved-preview-data.json> --expected-preview-sha256 <digest> --confirmation-ref <non-sensitive-confirmation-id> --request-id <fresh-UUID> --subject-id <selected-subject>
 ```
 
-Repeat `--subject-id` for selected papers. Omitting all subjects returns an empty approval list and excludes everything; it never means select all. Record the returned `data.approval_refs` exactly.
+Repeat `--subject-id` for each selected paper or cleanup pair. Omitting all subjects returns an empty approval list and excludes everything; it never means select all. Record the returned `data.approval_refs` exactly.
 
 ```bash
 uv run paper_reader_batch apply --manifest <batch-root>/manifest.json --run-root <batch-root> --request-id <different-fresh-UUID> --approval '<one-complete-BoundApprovalRef-JSON>'

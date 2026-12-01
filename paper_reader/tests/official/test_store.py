@@ -62,6 +62,36 @@ def test_missing_sequence_and_duplicate_send_identity_rejected(api, store, event
     (store.root / ref.path).rename(store.root / ref.path.replace("00000000000000000001", "00000000000000000002"))
     with pytest.raises(api.operations.WorkflowError, match="journal_corrupt"):
         store.events("op_1")
+    with pytest.raises(api.operations.WorkflowError, match="journal_corrupt"):
+        store.events_many(("another_operation",))
+
+
+def test_concurrent_appenders_cannot_both_advance_the_same_head(api, store, event_data, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    first = api.operations.OperationEvent(**event_data)
+    head = store.append_event(first, expected_head=None)
+    ready = Barrier(2)
+    flock = api.store.fcntl.flock
+    def take_lock(fd, mode):
+        if mode == api.store.fcntl.LOCK_EX:
+            ready.wait(timeout=5)
+        return flock(fd, mode)
+    monkeypatch.setattr(api.store.fcntl, 'flock', take_lock)
+
+    def append(request_id):
+        writer = api.store.FileRunStore(store.root, coordination_root=store.coordination_root)
+        event = api.operations.OperationEvent(**(event_data | dict(seq=2, previous_digest=head.sha256,
+            state='uncertain', request_id=request_id)))
+        try:
+            writer.append_event(event, expected_head=head.sha256)
+        except api.operations.WorkflowError as exc:
+            return exc.code
+        return 'committed'
+
+    with ThreadPoolExecutor(max_workers=2) as writers:
+        assert sorted(writers.map(append, ('request_a', 'request_b'))) == ['committed', 'journal_corrupt']
+    assert len(store.events(first.operation_id)) == 2
 
 
 @pytest.mark.parametrize("attack", ["symlink", "hardlink", "root_replaced", "parent_replaced"])

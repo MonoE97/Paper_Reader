@@ -74,6 +74,70 @@ def test_collection_union_own_version_change_allows_attachment(imported):
     assert [c[0] for c in w.transport.calls].count('patch') == 1
 
 
+@pytest.mark.parametrize('fault', ['before', 'after'])
+def test_lost_collection_patch_restarts_without_recreating_the_pdf(imported, fault):
+    w = imported(existing=True)
+    patch = w.plan.operations[0]
+    w.transport.faults['patch'] = fault
+    apply(w)
+    restart(w)
+    result = w.api.reconcile_plan(w.plan, gateway=w.live, store=w.store).operations[0]
+    if fault == 'before':
+        assert result.state == 'uncertain'
+        assert json.loads(w.store.read_bytes(result.readback))['matches'] == []
+        # Other explicitly approved work may finish before this retry.
+        assert apply(w).operations[-1].state == 'verified'
+        w.transport.items[patch.target_key]['meta'] = {'numChildren': 1}
+        w.api.retry_operation(w.plan, operation_id=patch.operation_id, acknowledge_no_match=True,
+            confirmation_ref='retry-only-classification', gateway=w.live, store=w.store)
+    else:
+        assert result.state == 'verified'
+    assert apply(w).local_status == 'local_verified'
+    stages = [c[0] for c in w.transport.calls]
+    assert stages.count('patch') == (2 if fault == 'before' else 1)
+    assert stages.count('create') == stages.count('upload_register') == 1
+
+
+@pytest.mark.parametrize('change', ['edited', 'new_field_after', 'removed'])
+def test_collection_recovery_distinguishes_conflicts_from_zero_effect(imported, change):
+    w = imported(existing=True)
+    patch = w.plan.operations[0]
+    w.transport.faults['patch'] = 'after' if change == 'new_field_after' else 'before'
+    approval = w.api.approve_plan(w.plan, selected_operation_ids=(patch.operation_id,),
+        expected_plan_sha256=w.approval.plan.sha256, confirmation_ref='classify', store=w.store)
+    w.api.apply_plan(w.plan, approval, gateway=w.live, credentials=w.credentials, store=w.store)
+    if change == 'removed':
+        w.transport.items.pop(patch.target_key)
+    else:
+        w.transport.save(patch.target_key, {**w.transport.items[patch.target_key]['data'], 'abstractNote': 'new user text'})
+    assert w.api.reconcile_plan(w.plan, gateway=w.live, store=w.store).operations[0].state == 'blocked'
+    with pytest.raises(WorkflowError, match='approval_mismatch'):
+        w.api.retry_operation(w.plan, operation_id=patch.operation_id, acknowledge_no_match=True,
+            confirmation_ref='should not retry', gateway=w.live, store=w.store)
+
+
+@pytest.mark.parametrize('change,state', [('unavailable', 'uncertain'), ('edited', 'blocked')])
+def test_unverified_collection_readback_stops_before_using_old_parent_version(imported, change, state):
+    w = imported(existing=True)
+    request = w.transport.request
+    def interrupt(method, url, **kwargs):
+        if method == 'GET' and w.transport.calls:
+            w.transport.request = request
+            if change == 'unavailable':
+                return w.transport.response(503)
+            data = w.transport.items['PARENT01']['data']
+            w.transport.save('PARENT01', {**data, 'title': 'external edit'})
+        return request(method, url, **kwargs)
+    w.transport.request = interrupt
+    result = apply(w)
+    assert [op.state for op in result.operations] == [state, 'planned', 'planned']
+    assert [call[0] for call in w.transport.calls] == ['patch']
+    if change == 'unavailable':
+        restart(w)
+        assert apply(w).local_status == 'local_verified'
+        assert [call[0] for call in w.transport.calls].count('patch') == 1
+
+
 @pytest.mark.parametrize('readback', ['promoted', 'changed', 'missing', 'conflicting', 'extra_text'])
 def test_parent_identifier_promotion_preserves_exact_approved_value(imported, readback):
     w = imported()

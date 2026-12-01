@@ -117,7 +117,7 @@ def preview(run_root: Root, coordination_root: Coordination, plan: Annotated[str
         validate_plan_artifacts(value, store)
     else:
         validate_plan(value, store)
-    return services.preview_plan(value)
+    return services.preview_plan(value, store=store)
 
 
 @ingest.command('inspect')

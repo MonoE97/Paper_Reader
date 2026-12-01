@@ -1,5 +1,4 @@
 """Import bindings and observations; the operations executor owns every send."""
-from dataclasses import dataclass
 import json
 from pathlib import Path
 
@@ -10,19 +9,14 @@ from paper_reader.ingest.contracts import IdentificationEvidence, Identification
 from paper_reader.ingest.duplicates import match_duplicates
 from paper_reader.ingest.planner import _metadata_blockers, _source_current, validate_import_observations
 from paper_reader.official.client import _item, create_data
-from paper_reader.official.files import fingerprint_pdf
-from paper_reader.official.models import ParentCreate, AttachmentCreate, ItemSnapshot
+from paper_reader.official.files import attachment_fingerprint
+from paper_reader.official.models import ParentCreate, AttachmentCreate, ItemSnapshot, stored_item_fields
 from paper_reader.operations.contracts import (
     AddToCollections, CreateParent, CreateAttachment, UploadAttachment, ItemPrecondition,
     PredecessorPrecondition, ParentPayload, WorkflowError,
 )
-from paper_reader.operations.execution_state import history
+from paper_reader.operations.execution_state import ImportBinding, history
 from paper_reader.storage import canonical_json_bytes
-
-
-@dataclass(frozen=True)
-class ImportBinding:
-    operation: CreateParent | AddToCollections | CreateAttachment | UploadAttachment
 
 
 def bind_import(plan, store):
@@ -152,10 +146,14 @@ def fresh_import(plan, op, gateway, store):
     return version
 
 
-def _require_same_item(live, expected):
+def _same_revision(live, expected):
     # Zotero's wrapper meta.numChildren can change after our child creation.
-    # Identity, local version and all stored item data must still match.
-    if (live.key, live.version, live.raw_json['data']) != (expected.key, expected.version, expected.raw_json['data']):
+    return (live.key == expected.key and live.version == expected.version
+            and live.raw_json['data'] == expected.raw_json['data'])
+
+
+def _require_same_item(live, expected):
+    if not _same_revision(live, expected):
         raise WorkflowError('plan_stale', 'approved predecessor or existing item changed')
 
 
@@ -197,15 +195,12 @@ def read_import_content(plan, op, item, gateway, store):
     if isinstance(op, (CreateParent, CreateAttachment)):
         checks.append(_created_fields_equal(data, create_request(op)))
     elif isinstance(op, AddToCollections):
-        checks.append(_fields_equal(data, {**expected.raw_json['data'], 'collections': list(op.payload.collections)}))
+        after = {**expected.raw_json['data'], 'collections': list(op.payload.collections)}
+        checks.append(stored_item_fields(data) == stored_item_fields(after))
     else:
         checks.append(_fields_equal(data, {k: v for k, v in expected.raw_json['data'].items()
                                            if k not in ('md5', 'mtime')}))
-        try:
-            pdf = fingerprint_pdf(gateway.get_file_path(op.target_key))
-        except WorkflowError as exc:
-            if exc.code != 'attachment_unavailable':
-                raise
+        pdf = attachment_fingerprint(gateway, op.target_key)
         if pdf is not None:
             checks.append((pdf.size_bytes, pdf.sha256) == (op.payload.source.size_bytes, op.payload.source.sha256))
             checks.append(item.data.filename == op.payload.filename)
@@ -224,10 +219,14 @@ def observe_import(plan, op, gateway, store):
     before_version = gateway.get_library_version()
     if not gateway.item_exists(op.target_key):
         proof = {'matches': [], 'checks': [], 'item': None}
-        state, code = 'uncertain', 'write_uncertain'
+        state, code = ('blocked', 'verification_failed') if isinstance(op, AddToCollections) else ('uncertain', 'write_uncertain')
     else:
         item = gateway.get_item(op.target_key)
         proof = read_import_content(plan, op, item, gateway, store)
+        if isinstance(op, AddToCollections) and not all(proof['checks']):
+            if _same_revision(item, expected_before(plan, op, store)):
+                proof['matches'] = []
+                return _stable_observation(gateway, before_version, proof, 'uncertain', 'write_uncertain')
         if proof.get('file_absent'):
             expected = expected_before(plan, op, store)
             if item == expected and not item.raw_json['data'].get('md5'):

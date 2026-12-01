@@ -179,13 +179,49 @@ def test_trash_requires_all_preservation_operations_in_selection(cleanup_case):
     assert error.value.code == 'dependency_excluded'
 
 
-def test_same_pdf_does_not_create_extra_attachment_move(cleanup_case):
-    c = cleanup_case
+def identical_pdf_plan(c):
     c.files['PDFLOSE1'].write_bytes(c.files['PDFKEEP1'].read_bytes())
     pair = c.pair.model_copy(update={'pdfs': tuple(p.model_copy(update={
         'source': fingerprint_pdf(c.files[p.key])}) for p in c.pair.pdfs)})
-    plan = services.plan_cleanup((pair,), run_id='same_pdf', gateway=c.gateway, store=c.store)
+    return services.plan_cleanup((pair,), run_id='same_pdf', gateway=c.gateway, store=c.store)
+
+
+def test_same_pdf_does_not_create_extra_attachment_move(cleanup_case):
+    plan = identical_pdf_plan(cleanup_case)
     assert [op.type for op in plan.operations] == ['update_keeper', 'trash_item']
+
+
+def test_final_readback_finds_annotation_added_to_identical_trashed_pdf(cleanup_case):
+    c = cleanup_case
+    c.plan = c.transport.plan = identical_pdf_plan(c)
+    c.approval = services.approve_plan(c.plan, selected_operation_ids=tuple(op.operation_id for op in c.plan.operations),
+        expected_plan_sha256=artifact_ref(c.plan).sha256, confirmation_ref='identical files', store=c.store)
+    def add_annotation(key, patch):
+        if patch.get('deleted'):
+            c.transport.items['NEWANN01'] = {'key': 'NEWANN01', 'version': 7,
+                'data': {'itemType': 'annotation', 'parentItem': 'PDFLOSE1', 'deleted': True}}
+    c.transport.hook = add_annotation
+    assert apply(c).operations[-1].state == 'blocked'
+
+
+def test_moving_pdf_keeps_its_bound_trashed_annotations_visible_to_both_readbacks(cleanup_case):
+    from paper_reader.official.sync_report import observe_remote
+    c = cleanup_case
+    raw = {'key': 'OLDANN01', 'version': 7, 'data': {
+        'itemType': 'annotation', 'parentItem': 'PDFLOSE1', 'deleted': True, 'annotationComment': 'original'}}
+    c.transport.items[raw['key']] = raw
+    pair = c.pair.model_copy(update={'pdfs': tuple(
+        pdf.model_copy(update={'annotations': (_item(raw),)}) if pdf.key == 'PDFLOSE1' else pdf
+        for pdf in c.pair.pdfs)})
+    c.plan = c.transport.plan = services.plan_cleanup((pair,), run_id='annotated', gateway=c.gateway, store=c.store)
+    c.approval = services.approve_plan(c.plan, selected_operation_ids=tuple(op.operation_id for op in c.plan.operations),
+        expected_plan_sha256=artifact_ref(c.plan).sha256, confirmation_ref='annotated file', store=c.store)
+    local = apply(c)
+    assert local.local_status == 'local_verified'
+    peer = copy.copy(c.transport)
+    peer.context = peer.context.model_copy(update={'server_id': 'second-instance'})
+    observed = observe_remote(local, gateway=OfficialZoteroClient(peer.context, peer), store=c.store)
+    assert all(op.status == 'verified' for op in observed.operations)
 
 
 def test_readback_detects_unapproved_child_even_after_parent_trashed(cleanup_case):
@@ -199,6 +235,15 @@ def test_readback_detects_unapproved_child_even_after_parent_trashed(cleanup_cas
     assert c.store.events(c.plan.operations[-1].operation_id)[-1].state == 'blocked'
 
 
+def test_unbound_trashed_child_is_seen_before_cleanup_writes(cleanup_case):
+    c = cleanup_case
+    c.transport.items['OLDNOTE1'] = {'key': 'OLDNOTE1', 'version': 7,
+        'data': {'itemType': 'note', 'parentItem': 'LOSE0001', 'deleted': True}}
+    with pytest.raises(WorkflowError, match='plan_stale'):
+        apply(c)
+    assert c.credentials.calls == 0 and c.transport.writes == []
+
+
 def test_tampered_payload_rejected_locally_before_any_api_or_auth(cleanup_case):
     c = cleanup_case
     op = c.plan.operations[0]
@@ -210,3 +255,88 @@ def test_tampered_payload_rejected_locally_before_any_api_or_auth(cleanup_case):
     with pytest.raises(WorkflowError):
         apply(c)
     assert not c.transport.writes and c.credentials.calls == 0
+
+
+def test_restored_discard_collection_invalidates_approval_and_appears_in_new_preview(cleanup_case):
+    c = cleanup_case
+    restored = c.transport.collections.pop()
+    pair = c.pair.model_copy(update={'collections': c.gateway.get_collections()})
+    def plan():
+        return services.plan_cleanup((pair,), run_id='restored_category', gateway=c.gateway, store=c.store)
+    c.plan = c.transport.plan = plan()
+    c.approval = services.approve_plan(c.plan, selected_operation_ids=tuple(o.operation_id for o in c.plan.operations),
+        expected_plan_sha256=artifact_ref(c.plan).sha256, confirmation_ref='before restoration', store=c.store)
+    c.transport.collections.append(restored)
+    with pytest.raises(WorkflowError, match='plan_stale'):
+        apply(c)
+    assert c.credentials.calls == 0 and not c.transport.writes
+    assert not c.transport.items[c.pair.discard.key]['data'].get('deleted')
+    assert plan().operations[0].payload.collections == ('KEEPCL01', 'OLDCL001')
+
+
+@pytest.mark.parametrize('change,expected', [
+    ('none', 'verified'), ('partial', 'verified'), ('later_selection', 'verified'), ('note', 'conflict'),
+    ('file_changed', 'conflict'), ('file_unavailable', 'unavailable'),
+    ('missing_child', 'missing'), ('not_trashed', 'conflict'), ('moved_back', 'conflict'),
+    ('annotation', 'conflict'),
+])
+def test_peer_checks_only_approved_cleanup_with_independent_versions_and_files(cleanup_case, tmp_path, change, expected):
+    from paper_reader.official.sync_report import build_sync_report, observe_remote
+    c = cleanup_case
+    all_operations = c.approval
+    if change in ('partial', 'later_selection'):
+        c.approval = services.approve_plan(c.plan, selected_operation_ids=(c.plan.operations[0].operation_id,),
+            expected_plan_sha256=artifact_ref(c.plan).sha256, confirmation_ref='keeper only', store=c.store)
+    local = apply(c)
+    if change == 'later_selection':
+        services.apply_plan(c.plan, all_operations, gateway=c.gateway, credentials=c.credentials, store=c.store)
+    peer = copy.copy(c.transport)
+    peer.context = peer.context.model_copy(update={'server_id': 'second-instance'})
+    peer.items, peer.files, peer.writes = copy.deepcopy(peer.items), {}, []
+    for row in peer.items.values():
+        row['version'] = row['data']['version'] = 3
+    peer.collections = [{**entry, 'version': 2} for entry in peer.collections]
+    for key, path in c.files.items():
+        peer.files[key] = tmp_path / ('peer-' + key + '.pdf')
+        peer.files[key].write_bytes(path.read_bytes())
+    if change == 'note':
+        peer.items['NOTE0001']['data']['note'] += '<p>edited</p>'
+    elif change == 'file_changed':
+        peer.files['PDFLOSE1'].write_bytes(b'different bytes')
+    elif change == 'file_unavailable':
+        peer.files['PDFKEEP1'] = tmp_path / 'not-downloaded.pdf'
+    elif change == 'missing_child':
+        peer.items.pop('NOTE0001')
+    elif change == 'not_trashed':
+        peer.items['LOSE0001']['data'].pop('deleted')
+    elif change == 'moved_back':
+        peer.items['PDFLOSE1']['data']['parentItem'] = 'LOSE0001'
+    elif change == 'annotation':
+        peer.items['NEWANN01'] = {'key': 'NEWANN01', 'version': 3,
+            'data': {'itemType': 'annotation', 'parentItem': 'PDFLOSE1', 'annotationComment': 'edited'}}
+    gateway = OfficialZoteroClient(peer.context, peer)
+    observation = observe_remote(local, gateway=gateway, store=c.store)
+    report = build_sync_report(local, observation)
+    assert report.observation_status == expected
+    assert (report.sync_status == 'remote_observed') == (expected == 'verified')
+    assert {op.operation_id for op in observation.operations} == set(c.approval.selected_operation_ids)
+    if change == 'not_trashed':
+        assert [op.status for op in observation.operations] == ['verified', 'verified', 'conflict']
+    assert peer.writes == []
+
+
+def test_status_reads_three_operation_histories_in_one_scan(cleanup_case, monkeypatch):
+    c = cleanup_case
+    scans = []
+    snapshot = c.store._snapshot
+    def count(anchor):
+        scans.append(None)
+        return snapshot(anchor)
+    monkeypatch.setattr(c.store, '_snapshot', count)
+    assert apply(c).local_status == 'local_verified'
+    # Each synthetic PATCH separately inspects the durable started event.
+    apply_scans = len(scans) - len(c.transport.writes)
+    scans.clear()
+    assert services.plan_status(c.plan, store=c.store).local_status == 'local_verified'
+    print(f'cleanup scans: apply={apply_scans}, status={len(scans)}')
+    assert len(scans) == 1

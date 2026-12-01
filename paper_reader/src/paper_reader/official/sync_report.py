@@ -1,11 +1,12 @@
 """Read-only local duplicate scans and independently verified peer observations."""
 from itertools import combinations
 import re
+from typing import assert_never
 
 from paper_reader.ingest.contracts import AttachmentEvidence
 from paper_reader.ingest.duplicates import assess_candidate, item_metadata, normalized_identifier, normalized_text
 from paper_reader.note_hash import note_html_sha256
-from paper_reader.official.files import fingerprint_pdf
+from paper_reader.official.files import attachment_fingerprint
 from paper_reader.official.models import RemoteObservation, RemoteOperationObservation, SyncReport, ZoteroGateway
 from paper_reader.operations.contracts import ChangePlan, DuplicateMatch, DuplicateReport, ExecutionReport, WorkflowError
 from paper_reader.operations.store import RunStore, artifact_ref
@@ -61,12 +62,7 @@ def scan_duplicates(*, gateway: ZoteroGateway, store: RunStore) -> DuplicateRepo
                 raise WorkflowError('verification_failed', 'candidate attachment belongs to another parent')
             if len(attachments) >= LIMITS.artifact_tree_max_members:
                 raise WorkflowError('resource_limit', 'candidate attachments exceed member limit')
-            try:
-                pdf = fingerprint_pdf(gateway.get_file_path(child.key))
-            except WorkflowError as exc:
-                if exc.code != 'attachment_unavailable':
-                    raise
-                pdf = None
+            pdf = attachment_fingerprint(gateway, child.key)
             byte_count += pdf.size_bytes if pdf is not None else 0
             if byte_count > LIMITS.run_max_bytes:
                 raise WorkflowError('resource_limit', 'candidate PDF bytes exceed scan limit')
@@ -109,11 +105,8 @@ def _reading_source(binding, gateway):
         return proof, 'conflict'
     if proof['missing_keys']:
         return proof, 'missing'
-    try:
-        pdf = fingerprint_pdf(gateway.get_file_path(binding.attachment.key))
-    except WorkflowError as exc:
-        if exc.code != 'attachment_unavailable':
-            raise
+    pdf = attachment_fingerprint(gateway, binding.attachment.key)
+    if pdf is None:
         return {**proof, 'file_absent': True}, 'unavailable'
     source = binding.candidate.source
     proof.update(pdf_sha256=pdf.sha256, pdf_size_bytes=pdf.size_bytes)
@@ -127,7 +120,8 @@ def observe_remote(local: ExecutionReport, *, gateway: ZoteroGateway, store: Run
     Full verification is reused; no credential request, journal event or sync trigger.
     """
     from paper_reader.ingest.execution import read_import_content
-    from paper_reader.operations.execution_state import NoteBinding, validate_plan
+    from paper_reader.operations.cleanup import observe_peer_cleanup
+    from paper_reader.operations.execution_state import CleanupBinding, ImportBinding, NoteBinding, validate_plan
     from paper_reader.operations.reconcile import observe_note
     local = ExecutionReport.model_validate_json(canonical_json_bytes(local))
     if store.load(artifact_ref(local)) != local or local.local_status != 'local_verified':
@@ -141,13 +135,15 @@ def observe_remote(local: ExecutionReport, *, gateway: ZoteroGateway, store: Run
         raise WorkflowError('verification_failed', 'local result does not bind its original plan')
     bindings = {b.operation.operation_id: b for b in validate_plan(plan, store)}
     observed = []
-    proofs = []
     for result in local.operations:
         binding = bindings[result.operation_id]
         op = binding.operation
         if result.state != 'verified' or result.target_key != op.target_key:
             raise WorkflowError('verification_failed', 'local operation has not been verified')
-        if isinstance(binding, NoteBinding):
+        keys, note_hash = (op.target_key,), None
+        if isinstance(binding, CleanupBinding):
+            proof, status = observe_peer_cleanup(plan, binding, gateway)
+        elif isinstance(binding, NoteBinding):
             source_proof, source_status = _reading_source(binding, gateway)
             if op.payload.parent_key in source_proof['missing_keys']:
                 proof, state = {'matches': [], 'checks': []}, 'uncertain'
@@ -159,20 +155,19 @@ def observe_remote(local: ExecutionReport, *, gateway: ZoteroGateway, store: Run
             states = {source_status, 'verified' if state == 'verified' else 'missing' if not proof['matches'] else 'conflict'}
             status = next(s for s in ('conflict', 'unavailable', 'missing', 'verified') if s in states)
             proof = {**proof, 'reading_source': source_proof, 'pdf_sha256': source_proof.get('pdf_sha256')}
-        else:
+        elif isinstance(binding, ImportBinding):
             if not gateway.item_exists(op.target_key):
                 proof, status = {'matches': [], 'checks': [], 'item': None}, 'missing'
             else:
                 proof = read_import_content(plan, op, gateway.get_item(op.target_key), gateway, store)
                 status = 'conflict' if not all(proof['checks']) else 'unavailable' if proof.get('file_absent') else 'verified'
-            note_hash = None
-            keys = (op.target_key,)
-        proofs.append(proof)
-        observed.append((op.operation_id, keys, status, proof.get('pdf_sha256'), note_hash))
+        else:
+            assert_never(binding)
+        observed.append((op.operation_id, keys, status, proof, note_hash))
     _stable(gateway, context, version)
     operations = tuple(RemoteOperationObservation(operation_id=op, item_keys=keys, status=status,
-        readback=store.publish_bytes(canonical_json_bytes(proof), role='readback'), pdf_sha256=pdf, note_sha256=note)
-        for (op, keys, status, pdf, note), proof in zip(observed, proofs, strict=True))
+        readback=store.publish_bytes(canonical_json_bytes(proof), role='readback'),
+        pdf_sha256=proof.get('pdf_sha256'), note_sha256=note) for op, keys, status, proof, note in observed)
     return RemoteObservation(context=context, observed_at=rfc3339_utc(),
                              local_result=artifact_ref(local), operations=operations)
 

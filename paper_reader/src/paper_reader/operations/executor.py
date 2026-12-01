@@ -6,12 +6,12 @@ from paper_reader.official.files import fingerprint_pdf
 from paper_reader.official.uploads import UploadError
 from paper_reader.official.models import CredentialProvider, ItemCreate, ItemPatch, ZoteroGateway
 from paper_reader.operations.contracts import Approval, ChangePlan, WorkflowError, AddToCollections, UploadAttachment
-from paper_reader.operations.execution_state import (NoteBinding, can_send, history, record, report,
-    validate_approval, validate_plan, operation_stages, upload_can_resume)
+from paper_reader.operations.execution_state import (CleanupBinding, NoteBinding, OperationBinding, can_send,
+    histories, history, record, report, validate_approval, validate_plan, operation_stages, upload_can_resume)
 from paper_reader.operations.reconcile import reconcile_operation
 from paper_reader.operations.store import RunStore
 from paper_reader.zotero_live import _parse_headings
-from paper_reader.operations.cleanup import CleanupBinding, fresh_cleanup, expected_items
+from paper_reader.operations.cleanup import fresh_cleanup
 
 
 def _fresh(plan, binding, gateway):
@@ -35,7 +35,7 @@ def _fresh(plan, binding, gateway):
     return version
 
 
-def _preflight(plan, binding, gateway, store):
+def _preflight(plan, binding: OperationBinding, gateway, store):
     if isinstance(binding, CleanupBinding):
         return fresh_cleanup(plan, binding, gateway, store)
     if isinstance(binding, NoteBinding):
@@ -44,12 +44,11 @@ def _preflight(plan, binding, gateway, store):
     return fresh_import(plan, binding.operation, gateway, store)
 
 
-def _send(plan, binding, gateway, store, key, version, started):
+def _send(plan, binding: OperationBinding, gateway, store, key, version, started):
     op = binding.operation
     if isinstance(binding, CleanupBinding):
-        before = expected_items(plan, binding, store)[op.target_key]
         return (gateway.patch_cleanup_item(op.target_key, op.payload,
-                expected_version=before.version, credentials=key),)
+                expected_version=op.before.version, credentials=key),)
     if isinstance(binding, NoteBinding):
         payload = ItemCreate(key=op.target_key, parent_key=op.payload.parent_key,
                             html=op.payload.html, tags=op.payload.tags)
@@ -63,105 +62,101 @@ def _send(plan, binding, gateway, store, key, version, started):
     return gateway.create_items((payload,), library_version=version, credentials=key, write_token=started.attempt_id)
 
 
+def _send_failure(plan, binding, gateway, store, key, version, started):
+    """Classify a durable send. Only readback can establish success."""
+    try:
+        results = _send(plan, binding, gateway, store, key, version, started)
+    except UploadError as exc:
+        return ('uncertain' if exc.uncertain else 'blocked', exc.code)
+    except Exception:
+        return 'uncertain', 'write_uncertain'
+    if len(results) != 1 or results[0].key != binding.operation.target_key or results[0].state == 'unknown':
+        return 'uncertain', 'write_uncertain'
+    if results[0].state == 'failed':
+        return 'blocked', results[0].error_code
+    return None
+
+
+_STOP_ERRORS = ('auth_required', 'auth_denied', 'rate_limited')
+
+
+def _apply_operation(plan, binding: OperationBinding, approval, events, *, gateway, credentials, store) -> bool:
+    """Advance one selected operation. Return True when the whole apply must stop."""
+    op = binding.operation
+    if not can_send(events):
+        if not isinstance(binding, NoteBinding) and events[-1].state == 'verified':
+            return False
+        last = reconcile_operation(plan, binding, gateway=gateway, store=store)
+        if not isinstance(op, UploadAttachment):
+            if isinstance(binding, CleanupBinding):
+                return last.state != 'verified'
+            return isinstance(op, AddToCollections) and last.state == 'blocked'
+        events = history(plan, op.operation_id, store)
+        if not upload_can_resume(events, store):
+            return False
+
+    _preflight(plan, binding, gateway, store)
+    stage = operation_stages(op)[0]
+    # A resumed attempt remains bound to its original approval.
+    if events:
+        approval = store.load(events[-1].approval)
+    if not events or events[-1].state in ('blocked', 'uncertain'):
+        record(plan, op.operation_id, approval, store, state='approved', stage=stage,
+               attempt_id=uuid4().hex, readback=events[-1].readback if events else None)
+
+    if isinstance(op, UploadAttachment):
+        from paper_reader.ingest.upload import upload_attachment
+        code = upload_attachment(plan, op, approval, gateway=gateway, credentials=credentials, store=store)
+        if code is None:
+            reconcile_operation(plan, binding, gateway=gateway, store=store)
+        return code in _STOP_ERRORS
+
+    try:
+        key = credentials.get_key(plan.context)
+    except WorkflowError as exc:
+        record(plan, op.operation_id, approval, store, state='blocked', stage=stage, error_code=exc.code)
+        return True
+    # The native dialog can stay open while the user edits the library.
+    for ref in plan.inputs:
+        store.read_bytes(ref)
+    version = _preflight(plan, binding, gateway, store)
+    started = record(plan, op.operation_id, approval, store, state='started', stage=stage)
+    failure = _send_failure(plan, binding, gateway, store, key, version, started)
+    del key
+    if failure:
+        state, code = failure
+        last = record(plan, op.operation_id, approval, store, state=state, stage=stage, error_code=code)
+        if code == 'auth_required':
+            credentials.invalidate(plan.context)
+        if code in _STOP_ERRORS:
+            return True
+    else:
+        try:
+            last = reconcile_operation(plan, binding, gateway=gateway, store=store)
+        except WorkflowError as exc:
+            last = record(plan, op.operation_id, approval, store, state='uncertain', stage='readback', error_code=exc.code)
+    # Later operations may depend on the revision or preserved contents of the patched item.
+    return stage == 'patch' and last.state != 'verified'
+
+
 def apply_plan(plan: ChangePlan, approval: Approval, *, gateway: ZoteroGateway,
                credentials: CredentialProvider, store: RunStore):
     # Admission is entirely local; even native authorization requires a valid approval.
     approval = validate_approval(plan, approval, store)
     selected_ids = approval.selected_operation_ids
-    bindings = validate_plan(plan, store)
-    selected = [b for b in bindings if b.operation.operation_id in selected_ids]
-    for binding in selected:
-        history(plan, binding.operation.operation_id, store)
+    selected = [b for b in validate_plan(plan, store) if b.operation.operation_id in selected_ids]
+    histories(plan, selected_ids, store)
     if gateway.context != plan.context:
         raise WorkflowError('instance_changed', 'plan belongs to another instance/library')
     with store.library_lock(plan.context):
         for binding in selected:
             op = binding.operation
-            events = history(plan, op.operation_id, store)
+            journals = histories(plan, (op.operation_id, *op.depends_on), store)
             store.bind_operation(plan, op.operation_id)
-            if any(history(plan, dependency, store)[-1].state != 'verified'
-                   if history(plan, dependency, store) else True for dependency in op.depends_on):
+            if any(not journals[dep] or journals[dep][-1].state != 'verified' for dep in op.depends_on):
                 continue
-            if not can_send(events):
-                if not isinstance(binding, NoteBinding) and events[-1].state == 'verified':
-                    continue
-                reconcile_operation(plan, binding, gateway=gateway, store=store)
-                events = history(plan, op.operation_id, store)
-                if isinstance(binding, CleanupBinding) and events[-1].state != 'verified':
-                    break
-                if not (isinstance(op, UploadAttachment) and upload_can_resume(events, store)):
-                    continue
-            _preflight(plan, binding, gateway, store)
-            stage = operation_stages(op)[0]
-            attempt_approval = approval
-            if not events or events[-1].state in ('blocked', 'uncertain'):
-                if events:
-                    attempt_approval = store.load(events[-1].approval)
-                record(plan, op.operation_id, attempt_approval, store, state='approved', stage=stage,
-                       attempt_id=uuid4().hex, readback=events[-1].readback if events else None)
-            else:
-                # Continue the already approved attempt; re-approval cannot change its identity.
-                attempt_approval = store.load(events[-1].approval)
-            if isinstance(op, UploadAttachment):
-                from paper_reader.ingest.upload import upload_attachment
-                code = upload_attachment(plan, op, attempt_approval,
-                    gateway=gateway, credentials=credentials, store=store)
-                if code in ('auth_required', 'auth_denied', 'rate_limited'):
-                    break
-                if code is None:
-                    reconcile_operation(plan, binding, gateway=gateway, store=store)
-                continue
-            try:
-                key = credentials.get_key(plan.context)
-            except WorkflowError as exc:
-                record(plan, op.operation_id, attempt_approval, store, state='blocked', stage=stage, error_code=exc.code)
-                break  # no additional dialogs for this apply call
-            # The native dialog can stay open while the user edits the library.
-            for ref in plan.inputs:
-                store.read_bytes(ref)
-            version = _preflight(plan, binding, gateway, store)
-            started = record(plan, op.operation_id, attempt_approval, store, state='started', stage=stage)
-            try:
-                results = _send(plan, binding, gateway, store, key, version, started)
-            except UploadError as exc:
-                record(plan, op.operation_id, attempt_approval, store,
-                       state='uncertain' if exc.uncertain else 'blocked', stage=stage, error_code=exc.code)
-                if exc.code == 'auth_required':
-                    credentials.invalidate(plan.context)
-                if exc.code in ('auth_required', 'auth_denied', 'rate_limited'):
-                    break
-                if isinstance(binding, CleanupBinding):
-                    break
-                continue
-            except Exception:
-                # Once started is durable, no exception can authorize another send.
-                record(plan, op.operation_id, attempt_approval, store, state='uncertain', stage=stage, error_code='write_uncertain')
-                if isinstance(binding, CleanupBinding):
-                    break
-                continue
-            finally:
-                del key
-            if len(results) != 1 or results[0].key != op.target_key or results[0].state == 'unknown':
-                record(plan, op.operation_id, attempt_approval, store, state='uncertain', stage=stage, error_code='write_uncertain')
-                if isinstance(binding, CleanupBinding):
-                    break
-                continue
-            result, = results
-            if result.state == 'failed':
-                record(plan, op.operation_id, attempt_approval, store, state='blocked', stage=stage, error_code=result.error_code)
-                if result.error_code == 'auth_required':
-                    credentials.invalidate(plan.context)
-                if result.error_code in ('auth_required', 'auth_denied', 'rate_limited'):
-                    break
-                if isinstance(binding, CleanupBinding):
-                    break
-                continue
-            try:
-                reconcile_operation(plan, binding, gateway=gateway, store=store)
-            except WorkflowError as exc:
-                record(plan, op.operation_id, attempt_approval, store, state='uncertain',
-                       stage='readback', error_code=exc.code)
-            if isinstance(binding, CleanupBinding) and history(plan, op.operation_id, store)[-1].state != 'verified':
+            if _apply_operation(plan, binding, approval, journals[op.operation_id],
+                                gateway=gateway, credentials=credentials, store=store):
                 break
         result = report(plan, store, selected=selected_ids)
         store.publish(result)
@@ -184,8 +179,7 @@ def retry_operation(plan: ChangePlan, *, operation_id: str, acknowledge_no_match
         events = history(plan, operation_id, store)
         if events[-1].state not in ('uncertain', 'started') or any(e.state == 'verified' for e in events):
             raise WorkflowError('approval_mismatch', 'operation is not awaiting no-match retry')
-        reconcile_operation(plan, binding, gateway=gateway, store=store)
-        last = history(plan, operation_id, store)[-1]
+        last = reconcile_operation(plan, binding, gateway=gateway, store=store)
         if (last.state != 'uncertain' or last.readback is None
                 or json.loads(store.read_bytes(last.readback)).get('matches') != []):
             raise WorkflowError('approval_mismatch', 'latest reconciliation is not a no-match result')

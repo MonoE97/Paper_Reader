@@ -64,6 +64,18 @@ class ItemSnapshot(StrictContractModel):
     raw_json: JsonObject
 
 
+def stored_item_fields(data):
+    """Stored Zotero content, independent of revision and set ordering."""
+    fields = {key: value for key, value in data.items() if key not in ('key', 'version', 'dateModified')}
+    if 'collections' in fields:
+        fields['collections'] = sorted(fields['collections'])
+    if 'tags' in fields:
+        fields['tags'] = sorted((tag['tag'], tag.get('type', 0)) for tag in fields['tags'])
+    if not fields.get('deleted'):
+        fields.pop('deleted', None)
+    return fields
+
+
 class CollectionSnapshot(StrictContractModel):
     key: ItemKey
     parent_key: ItemKey | None

@@ -10,8 +10,9 @@ from typer.core import TyperGroup
 
 from paper_reader_batch import __version__
 from paper_reader_batch.official_workflow.client import CoreProcessClient
-from paper_reader_batch.official_workflow.contracts import BatchManifest, PreviewDocument, BoundApprovalRef, CommandResult
+from paper_reader_batch.official_workflow.contracts import PreviewDocument, BoundApprovalRef, CommandResult
 from paper_reader_batch.official_workflow.driver import BatchDriver
+from paper_reader_batch.official_workflow.store import load_manifest
 from paper_reader_batch.v2_errors import BatchRuntimeError
 from paper_reader_batch.v2_json import MAX_JSON_ARTIFACT_BYTES, read_bytes
 
@@ -74,7 +75,7 @@ def load(path, model):
 
 
 def driver(manifest, run_root):
-    manifest = load(manifest, BatchManifest)
+    manifest = load_manifest(manifest)
     return BatchDriver(client=CoreProcessClient(manifest.paper_reader_root), run_root=run_root, manifest=manifest)
 
 
@@ -101,8 +102,8 @@ def approve(manifest: Root, run_root: Root, preview: Root,
 @app.command('apply')
 @command('apply')
 def apply(manifest: Root, run_root: Root, request_id: Annotated[str, typer.Option()],
-          approval: Annotated[list[str], typer.Option()]):
-    refs = tuple(BoundApprovalRef.model_validate_json(value) for value in approval)
+          approval: Annotated[list[str] | None, typer.Option()] = None):
+    refs = tuple(BoundApprovalRef.model_validate_json(value) for value in approval or ())
     return driver(manifest, run_root).apply(refs, request_id=request_id)
 
 

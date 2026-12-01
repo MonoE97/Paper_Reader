@@ -5,7 +5,7 @@ import fcntl
 from hashlib import sha256
 from pathlib import Path
 import re
-from typing import ContextManager, Iterator, Protocol, get_args
+from typing import ContextManager, Iterable, Iterator, Protocol, get_args
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -45,6 +45,7 @@ _ARTIFACT_LOCATIONS = {
 }
 _IDENTIFIER = TypeAdapter(PortableIdentifier)
 _EVENT_NAME = re.compile(r"[0-9]{20}\.json\Z")
+JournalIndex = dict[str, list[tuple[OperationEvent, ArtifactRef]]]
 
 
 def artifact_ref(model: ContractArtifact) -> ArtifactRef:
@@ -96,7 +97,7 @@ class FileRunStore:
             raise WorkflowError("resource_limit", "run exceeds storage limits") from exc
 
     @contextmanager
-    def _locked(self) -> Iterator[tuple[OwnedDirectoryAnchor, tuple[ImmutableTreeEntry, ...]]]:
+    def _locked(self) -> Iterator[tuple[OwnedDirectoryAnchor, tuple[ImmutableTreeEntry, ...], JournalIndex]]:
         with self._anchor() as anchor:
             # Unsupported/corrupt journals fail before taking any lock.
             self._journals(anchor, self._snapshot(anchor))
@@ -104,8 +105,7 @@ class FileRunStore:
             try:
                 validate_directory_anchor(anchor)
                 entries = self._snapshot(anchor)
-                self._journals(anchor, entries)
-                yield anchor, entries
+                yield anchor, entries, self._journals(anchor, entries)
             finally:
                 fcntl.flock(anchor.descriptor, fcntl.LOCK_UN)
 
@@ -154,19 +154,19 @@ class FileRunStore:
             raise ValueError("unknown artifact role")
         self._check_size(content)
         path = f"{role}/{sha256(content).hexdigest()}.bin"
-        with self._locked() as (anchor, entries):
+        with self._locked() as (anchor, entries, _):
             return self._publish(anchor, entries, content, path, role)
 
     def publish(self, model: ContractArtifact) -> ArtifactRef:
         content = canonical_json_bytes(model)
         self._check_size(content)
         ref = artifact_ref(model)
-        with self._locked() as (anchor, entries):
+        with self._locked() as (anchor, entries, _):
             return self._publish(anchor, entries, content, ref.path, ref.role)
 
     def _journals(self, anchor: OwnedDirectoryAnchor, entries: tuple[ImmutableTreeEntry, ...]
-                  ) -> dict[str, list[tuple[OperationEvent, ArtifactRef]]]:
-        journals: dict[str, list[tuple[OperationEvent, ArtifactRef]]] = {}
+                  ) -> JournalIndex:
+        journals: JournalIndex = {}
         for entry in sorted(entries, key=lambda entry: entry.path):
             parts = Path(entry.path).parts
             if not parts or parts[0] != "operations" or entry.kind == "directory":
@@ -205,10 +205,13 @@ class FileRunStore:
                 raise WorkflowError("journal_corrupt", "send identity was already started")
 
     def events(self, operation_id: str) -> tuple[OperationEvent, ...]:
-        _IDENTIFIER.validate_python(operation_id)
+        return self.events_many((operation_id,))[operation_id]
+
+    def events_many(self, operation_ids: Iterable[str]) -> dict[str, tuple[OperationEvent, ...]]:
+        ids = tuple(_IDENTIFIER.validate_python(key) for key in operation_ids)
         with self._anchor() as anchor:
-            journal = self._journals(anchor, self._snapshot(anchor)).get(operation_id, [])
-            return tuple(event for event, _ in journal)
+            journals = self._journals(anchor, self._snapshot(anchor))
+            return {key: tuple(event for event, _ in journals.get(key, ())) for key in ids}
 
     def append_event(self, event: OperationEvent, *, expected_head: str | None) -> ArtifactRef:
         content = canonical_json_bytes(event)
@@ -216,8 +219,8 @@ class FileRunStore:
         checked = parse_artifact(content)
         if not isinstance(checked, OperationEvent):
             raise WorkflowError("journal_corrupt", "append_event requires an event")
-        with self._locked() as (anchor, entries):
-            journal = self._journals(anchor, entries).get(checked.operation_id, [])
+        with self._locked() as (anchor, entries, journals):
+            journal = journals.get(checked.operation_id, [])
             if checked.seq <= len(journal):
                 previous, ref = journal[checked.seq - 1]
                 if previous == checked and expected_head == checked.previous_digest:
